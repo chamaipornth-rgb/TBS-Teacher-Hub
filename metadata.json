@@ -1,0 +1,6 @@
+{
+  "name": "ระบบส่งงานครู โรงเรียนท่าบ่อ",
+  "description": "ระบบบริหารจัดการและติดตามการส่งงานครู โรงเรียนท่าบ่อ สพม.หนองคาย",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
