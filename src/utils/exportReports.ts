@@ -101,7 +101,12 @@ export async function exportReportToExcel({
       if (!sub) return 'ยังไม่ส่ง';
       const parts = [`ส่งแล้ว (${formatThaiDateTime(sub.at)})`];
       if (sub.link) parts.push(sub.link);
-      if (sub.files?.length) parts.push(`ไฟล์ ${sub.files.length} ไฟล์`);
+      if (sub.files?.length) {
+        parts.push(`ไฟล์ ${sub.files.length} ไฟล์`);
+        for (const f of sub.files) {
+          if (f.driveUrl) parts.push(f.driveUrl);
+        }
+      }
       return parts.join('\n');
     });
 

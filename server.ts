@@ -19,6 +19,8 @@ const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
+const DEFAULT_DRIVE_ROOT_FOLDER_ID = '1tAPPLikXZCET7fDI6laMh6VvE0lRilP8';
+
 interface StoredFileRecord {
   id: string;
   filename: string;
@@ -26,6 +28,16 @@ interface StoredFileRecord {
   mimeType: string;
   size: number;
   folderName?: string;
+  driveFileId?: string;
+  driveUrl?: string;
+  driveFolderUrl?: string;
+}
+
+interface DriveBridgeStoredConfig {
+  enabled: boolean;
+  webAppUrl: string;
+  rootFolderId: string;
+  secret: string;
 }
 
 interface StoreSchema {
@@ -34,6 +46,7 @@ interface StoreSchema {
   submissions: Record<string, Submission>;
   files: Record<string, StoredFileRecord>;
   adminHash: string | null;
+  driveBridge?: DriveBridgeStoredConfig;
 }
 
 const SESSION_SECRET =
@@ -73,6 +86,25 @@ function loadStore(): StoreSchema {
       files:
         parsed.files && typeof parsed.files === 'object' ? parsed.files : {},
       adminHash: typeof parsed.adminHash === 'string' ? parsed.adminHash : null,
+      driveBridge:
+        parsed.driveBridge && typeof parsed.driveBridge === 'object'
+          ? {
+              enabled: Boolean(parsed.driveBridge.enabled),
+              webAppUrl:
+                typeof parsed.driveBridge.webAppUrl === 'string'
+                  ? parsed.driveBridge.webAppUrl
+                  : '',
+              rootFolderId:
+                typeof parsed.driveBridge.rootFolderId === 'string' &&
+                parsed.driveBridge.rootFolderId
+                  ? parsed.driveBridge.rootFolderId
+                  : DEFAULT_DRIVE_ROOT_FOLDER_ID,
+              secret:
+                typeof parsed.driveBridge.secret === 'string'
+                  ? parsed.driveBridge.secret
+                  : '',
+            }
+          : undefined,
     };
   } catch {
     const initial = createInitialStore();
@@ -191,6 +223,170 @@ function isValidHttpsUrl(urlStr: string): boolean {
   }
 }
 
+function extractDriveFolderId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^[a-zA-Z0-9_-]{10,120}$/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'drive.google.com') {
+      return '';
+    }
+    const folderMatch = parsed.pathname.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
+    if (folderMatch?.[1]) return folderMatch[1];
+    const idParam = parsed.searchParams.get('id') || '';
+    if (/^[a-zA-Z0-9_-]{10,120}$/.test(idParam)) return idParam;
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function isAllowedAppsScriptHost(hostname: string): boolean {
+  return hostname === 'script.google.com' || hostname === 'script.googleusercontent.com';
+}
+
+function isValidAppsScriptUrl(urlStr: string): boolean {
+  if (!urlStr) return false;
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return false;
+    }
+    if (!isAllowedAppsScriptHost(parsed.hostname)) return false;
+    return (
+      parsed.pathname.startsWith('/macros/') ||
+      parsed.pathname.startsWith('/a/macros/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isValidGoogleDriveUrl(urlStr: string): boolean {
+  if (!urlStr) return false;
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== 'https:') return false;
+    return (
+      parsed.hostname === 'drive.google.com' ||
+      parsed.hostname === 'docs.google.com' ||
+      parsed.hostname === 'lh3.googleusercontent.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getEffectiveDriveBridge(): {
+  enabled: boolean;
+  webAppUrl: string;
+  rootFolderId: string;
+  secret: string;
+  hasEnvUrl: boolean;
+  hasEnvSecret: boolean;
+} {
+  const envUrl = process.env.APPS_SCRIPT_URL?.trim() || '';
+  const envSecret = process.env.APPS_SCRIPT_SECRET?.trim() || '';
+  const envFolder = extractDriveFolderId(process.env.DRIVE_ROOT_FOLDER_ID || '');
+  const stored = store.driveBridge;
+
+  const webAppUrl = envUrl || stored?.webAppUrl || '';
+  const secret = envSecret || stored?.secret || '';
+  const rootFolderId =
+    envFolder ||
+    extractDriveFolderId(stored?.rootFolderId || '') ||
+    DEFAULT_DRIVE_ROOT_FOLDER_ID;
+  const enabled =
+    Boolean(envUrl ? true : stored?.enabled) && isValidAppsScriptUrl(webAppUrl);
+
+  return {
+    enabled,
+    webAppUrl,
+    rootFolderId,
+    secret,
+    hasEnvUrl: Boolean(envUrl),
+    hasEnvSecret: Boolean(envSecret),
+  };
+}
+
+interface AppsScriptResponse {
+  ok?: boolean;
+  error?: string;
+  message?: string;
+  rootFolderName?: string;
+  fileId?: string;
+  fileUrl?: string;
+  folderId?: string;
+  folderUrl?: string;
+}
+
+async function callAppsScript(
+  webAppUrl: string,
+  payload: Record<string, unknown>,
+): Promise<AppsScriptResponse> {
+  if (!isValidAppsScriptUrl(webAppUrl)) {
+    throw new Error('URL ของ Google Apps Script ไม่ถูกต้อง (ต้องเป็น https://script.google.com/...)');
+  }
+
+  let currentUrl = webAppUrl;
+  let method: 'POST' | 'GET' = 'POST';
+  let body: string | undefined = JSON.stringify(payload);
+  let res: globalThis.Response | null = null;
+
+  for (let hop = 0; hop < 6; hop++) {
+    res = await fetch(currentUrl, {
+      method,
+      headers:
+        method === 'POST'
+          ? { 'Content-Type': 'application/json', Accept: 'application/json' }
+          : { Accept: 'application/json' },
+      ...(method === 'POST' ? { body } : {}),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(45000),
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) break;
+      const nextUrl = new URL(loc, currentUrl);
+      if (nextUrl.protocol !== 'https:' || !isAllowedAppsScriptHost(nextUrl.hostname)) {
+        throw new Error('พบการเปลี่ยนเส้นทางออกจากโดเมน Google Apps Script ที่ไม่อนุญาต');
+      }
+      currentUrl = nextUrl.toString();
+      if (res.status === 301 || res.status === 302 || res.status === 303) {
+        method = 'GET';
+        body = undefined;
+      }
+      continue;
+    }
+    break;
+  }
+
+  if (!res) {
+    throw new Error('ไม่ได้รับการตอบกลับจาก Google Apps Script');
+  }
+
+  const rawText = await res.text();
+  let parsed: AppsScriptResponse;
+  try {
+    parsed = JSON.parse(rawText) as AppsScriptResponse;
+  } catch {
+    const snippet = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+    throw new Error(
+      res.ok
+        ? `Apps Script ตอบกลับไม่ใช่รูปแบบ JSON (${snippet || 'กรุณาตรวจสอบการ Deploy เป็น Web app ที่ทุกคนเข้าถึงได้'})`
+        : `Apps Script ตอบกลับสถานะ ${res.status}: ${snippet || 'เกิดข้อผิดพลาด'}`,
+    );
+  }
+
+  if (!res.ok || !parsed.ok) {
+    throw new Error(parsed.error || `Apps Script ส่งข้อผิดพลาด (${res.status})`);
+  }
+
+  return parsed;
+}
+
 function sanitizeFolderName(raw: string): string {
   const cleaned = raw
     .replace(/[\x00-\x1f/\\<>:"|?*]/g, ' ')
@@ -264,10 +460,13 @@ app.get('/api/bootstrap', (_req, res) => {
   const sortedTasks = [...store.tasks].sort(
     (a, b) => (a.created || 0) - (b.created || 0),
   );
+  const drive = getEffectiveDriveBridge();
   res.json({
     tasks: sortedTasks,
     teachers: store.teachers,
     submissions: store.submissions,
+    driveEnabled: drive.enabled,
+    driveRootFolderUrl: `https://drive.google.com/drive/folders/${drive.rootFolderId}`,
   });
 });
 
@@ -328,8 +527,198 @@ app.post('/api/admin/login', (req, res) => {
   res.json({ token: signAdminToken() });
 });
 
+app.get('/api/admin/drive-bridge', requireAdmin, (_req, res) => {
+  const effective = getEffectiveDriveBridge();
+  res.json({
+    enabled: Boolean(
+      effective.hasEnvUrl ? true : store.driveBridge?.enabled,
+    ),
+    webAppUrl: effective.hasEnvUrl ? '' : effective.webAppUrl,
+    rootFolderId: effective.rootFolderId,
+    rootFolderUrl: `https://drive.google.com/drive/folders/${effective.rootFolderId}`,
+    secret: effective.hasEnvSecret ? '' : effective.secret,
+    hasEnvUrl: effective.hasEnvUrl,
+    hasEnvSecret: effective.hasEnvSecret,
+  });
+});
+
+app.put('/api/admin/drive-bridge', requireAdmin, (req, res) => {
+  const enabled = Boolean(req.body?.enabled);
+  const rawUrl = typeof req.body?.webAppUrl === 'string' ? req.body.webAppUrl.trim() : '';
+  const rawFolder = typeof req.body?.rootFolder === 'string' ? req.body.rootFolder.trim() : '';
+  const rawSecret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+
+  const effective = getEffectiveDriveBridge();
+  const nextUrl = effective.hasEnvUrl ? effective.webAppUrl : rawUrl;
+
+  if ((enabled || rawUrl) && !isValidAppsScriptUrl(nextUrl)) {
+    res.status(400).json({
+      error: 'Web App URL ต้องขึ้นต้นด้วย https://script.google.com/.../exec เท่านั้น',
+    });
+    return;
+  }
+
+  const rootFolderId = rawFolder
+    ? extractDriveFolderId(rawFolder)
+    : effective.rootFolderId || DEFAULT_DRIVE_ROOT_FOLDER_ID;
+  if (!rootFolderId) {
+    res.status(400).json({
+      error: 'ลิงก์หรือรหัสโฟลเดอร์ Google Drive ไม่ถูกต้อง',
+    });
+    return;
+  }
+
+  if (rawSecret.length > 128) {
+    res.status(400).json({ error: 'รหัสลับต้องยาวไม่เกิน 128 ตัวอักษร' });
+    return;
+  }
+
+  const secretToSave = effective.hasEnvSecret
+    ? store.driveBridge?.secret || ''
+    : rawSecret || store.driveBridge?.secret || crypto.randomBytes(16).toString('hex');
+
+  store.driveBridge = {
+    enabled,
+    webAppUrl: effective.hasEnvUrl ? store.driveBridge?.webAppUrl || '' : rawUrl,
+    rootFolderId,
+    secret: secretToSave,
+  };
+  saveStore();
+
+  const updated = getEffectiveDriveBridge();
+  res.json({
+    enabled: Boolean(updated.hasEnvUrl ? true : store.driveBridge?.enabled),
+    webAppUrl: updated.hasEnvUrl ? '' : updated.webAppUrl,
+    rootFolderId: updated.rootFolderId,
+    rootFolderUrl: `https://drive.google.com/drive/folders/${updated.rootFolderId}`,
+    secret: updated.hasEnvSecret ? '' : updated.secret,
+    hasEnvUrl: updated.hasEnvUrl,
+    hasEnvSecret: updated.hasEnvSecret,
+  });
+});
+
+app.post('/api/admin/drive-bridge/test', requireAdmin, async (req, res) => {
+  const effective = getEffectiveDriveBridge();
+  const candidateUrl =
+    !effective.hasEnvUrl && typeof req.body?.webAppUrl === 'string' && req.body.webAppUrl.trim()
+      ? req.body.webAppUrl.trim()
+      : effective.webAppUrl;
+  const candidateSecret =
+    !effective.hasEnvSecret && typeof req.body?.secret === 'string'
+      ? req.body.secret.trim()
+      : effective.secret;
+  const candidateFolderId =
+    typeof req.body?.rootFolder === 'string' && req.body.rootFolder.trim()
+      ? extractDriveFolderId(req.body.rootFolder.trim())
+      : effective.rootFolderId;
+
+  if (!isValidAppsScriptUrl(candidateUrl)) {
+    res.status(400).json({
+      error: 'กรุณาระบุ Web App URL ของ Google Apps Script ที่ถูกต้อง (https://script.google.com/...)',
+    });
+    return;
+  }
+  if (!candidateFolderId) {
+    res.status(400).json({ error: 'ลิงก์หรือรหัสโฟลเดอร์ Google Drive ไม่ถูกต้อง' });
+    return;
+  }
+
+  try {
+    const result = await callAppsScript(candidateUrl, {
+      action: 'ping',
+      secret: candidateSecret,
+      rootFolderId: candidateFolderId,
+    });
+    res.json({
+      ok: true,
+      rootFolderName: result.rootFolderName || candidateFolderId,
+      message: result.message || 'เชื่อมต่อ Google Drive ผ่าน Apps Script สำเร็จ',
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'ทดสอบการเชื่อมต่อ Apps Script ไม่สำเร็จ',
+    });
+  }
+});
+
+app.post('/api/admin/drive-bridge/sync', requireAdmin, async (_req, res) => {
+  const effective = getEffectiveDriveBridge();
+  if (!effective.enabled) {
+    res.status(400).json({ error: 'กรุณาเปิดใช้งานและบันทึกการเชื่อมต่อ Apps Script ก่อน' });
+    return;
+  }
+
+  const taskById = new Map(store.tasks.map((t) => [t.id, t]));
+  const teacherById = new Map(store.teachers.map((t) => [t.id, t]));
+  let syncedCount = 0;
+  const errors: string[] = [];
+
+  for (const sub of Object.values(store.submissions)) {
+    const task = taskById.get(sub.task);
+    const teacher = teacherById.get(sub.teacher);
+    const folderLabel = task?.title || 'ทั่วไป';
+
+    for (const fileMeta of sub.files || []) {
+      if (fileMeta.driveFileId) continue;
+      const rec = store.files[fileMeta.id];
+      if (!rec) continue;
+      const resolved = path.resolve(UPLOADS_DIR, rec.filename);
+      if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+        continue;
+      }
+
+      try {
+        const buf = fs.readFileSync(resolved);
+        const uploadName = teacher
+          ? `${teacher.name} - ${rec.originalName}`.slice(0, 180)
+          : rec.originalName;
+        const driveResp = await callAppsScript(effective.webAppUrl, {
+          action: 'upload',
+          secret: effective.secret,
+          rootFolderId: effective.rootFolderId,
+          folderName: rec.folderName || folderLabel,
+          teacherName: teacher?.name || '',
+          teacherGroup: teacher?.group || '',
+          fileName: uploadName,
+          mimeType: rec.mimeType,
+          base64Data: buf.toString('base64'),
+        });
+
+        const driveUrl =
+          typeof driveResp.fileUrl === 'string' && isValidGoogleDriveUrl(driveResp.fileUrl)
+            ? driveResp.fileUrl
+            : '';
+        const driveFolderUrl =
+          typeof driveResp.folderUrl === 'string' && isValidGoogleDriveUrl(driveResp.folderUrl)
+            ? driveResp.folderUrl
+            : '';
+
+        rec.driveFileId = typeof driveResp.fileId === 'string' ? driveResp.fileId : undefined;
+        rec.driveUrl = driveUrl || undefined;
+        rec.driveFolderUrl = driveFolderUrl || undefined;
+
+        fileMeta.driveFileId = rec.driveFileId;
+        fileMeta.driveUrl = rec.driveUrl;
+        fileMeta.driveFolderUrl = rec.driveFolderUrl;
+        syncedCount++;
+      } catch (err) {
+        errors.push(
+          `${rec.originalName}: ${err instanceof Error ? err.message : 'ไม่สำเร็จ'}`,
+        );
+      }
+    }
+  }
+
+  saveStore();
+  res.json({
+    syncedCount,
+    errorCount: errors.length,
+    errors: errors.slice(0, 5),
+  });
+});
+
 app.post('/api/upload', (req, res) => {
-  upload.array('files', 5)(req, res, (err) => {
+  upload.array('files', 5)(req, res, async (err) => {
     if (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'อัปโหลดไฟล์ไม่สำเร็จ' });
       return;
@@ -346,8 +735,18 @@ app.post('/api/upload', (req, res) => {
         : typeof req.body?.taskId === 'string'
           ? req.body.taskId.trim()
           : '';
+    const rawTeacherId =
+      typeof req.query.teacherId === 'string'
+        ? req.query.teacherId.trim()
+        : typeof req.body?.teacherId === 'string'
+          ? req.body.teacherId.trim()
+          : '';
+
     const matchedTask = rawTaskId
       ? store.tasks.find((t) => t.id === rawTaskId)
+      : undefined;
+    const matchedTeacher = rawTeacherId
+      ? store.teachers.find((t) => t.id === rawTeacherId)
       : undefined;
     const folderLabel = matchedTask?.title || '';
     const folderSlug = folderLabel ? sanitizeFolderName(folderLabel) : '';
@@ -361,35 +760,117 @@ app.post('/api/upload', (req, res) => {
       }
     }
 
-    const results: UploadedFileMeta[] = uploadedFiles.map((f) => {
+    const effectiveDrive = getEffectiveDriveBridge();
+    const stagedFiles: Array<{
+      id: string;
+      storedRelName: string;
+      diskPath: string;
+      originalName: string;
+      mimeType: string;
+      size: number;
+      driveFileId?: string;
+      driveUrl?: string;
+      driveFolderUrl?: string;
+    }> = [];
+
+    for (const f of uploadedFiles) {
       const id = path.parse(f.filename).name;
       let storedRelName = f.filename;
+      let diskPath = f.path;
 
       if (targetSubdir && folderSlug) {
         const destPath = path.resolve(targetSubdir, f.filename);
         if (destPath.startsWith(UPLOADS_DIR + path.sep)) {
           fs.renameSync(f.path, destPath);
           storedRelName = `${folderSlug}/${f.filename}`;
+          diskPath = destPath;
         }
       }
 
-      store.files[id] = {
+      stagedFiles.push({
         id,
-        filename: storedRelName,
+        storedRelName,
+        diskPath,
         originalName: f.originalname.slice(0, 180),
         mimeType: f.mimetype,
         size: f.size,
+      });
+    }
+
+    if (effectiveDrive.enabled) {
+      try {
+        for (const sf of stagedFiles) {
+          const buf = fs.readFileSync(sf.diskPath);
+          const driveFileName = matchedTeacher
+            ? `${matchedTeacher.name} - ${sf.originalName}`.slice(0, 180)
+            : sf.originalName;
+
+          const driveResp = await callAppsScript(effectiveDrive.webAppUrl, {
+            action: 'upload',
+            secret: effectiveDrive.secret,
+            rootFolderId: effectiveDrive.rootFolderId,
+            folderName: folderLabel || 'ทั่วไป',
+            teacherName: matchedTeacher?.name || '',
+            teacherGroup: matchedTeacher?.group || '',
+            fileName: driveFileName,
+            mimeType: sf.mimeType,
+            base64Data: buf.toString('base64'),
+          });
+
+          if (typeof driveResp.fileId === 'string' && driveResp.fileId) {
+            sf.driveFileId = driveResp.fileId;
+          }
+          if (typeof driveResp.fileUrl === 'string' && isValidGoogleDriveUrl(driveResp.fileUrl)) {
+            sf.driveUrl = driveResp.fileUrl;
+          }
+          if (typeof driveResp.folderUrl === 'string' && isValidGoogleDriveUrl(driveResp.folderUrl)) {
+            sf.driveFolderUrl = driveResp.folderUrl;
+          }
+        }
+      } catch (driveErr) {
+        for (const sf of stagedFiles) {
+          if (sf.diskPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(sf.diskPath)) {
+            try {
+              fs.unlinkSync(sf.diskPath);
+            } catch {
+              // Ignore cleanup error
+            }
+          }
+        }
+        res.status(502).json({
+          error: `ส่งไฟล์เข้า Google Drive ผ่าน Apps Script ไม่สำเร็จ: ${
+            driveErr instanceof Error ? driveErr.message : 'กรุณาตรวจสอบการตั้งค่า Apps Script'
+          }`,
+        });
+        return;
+      }
+    }
+
+    const results: UploadedFileMeta[] = stagedFiles.map((sf) => {
+      store.files[sf.id] = {
+        id: sf.id,
+        filename: sf.storedRelName,
+        originalName: sf.originalName,
+        mimeType: sf.mimeType,
+        size: sf.size,
         ...(folderLabel ? { folderName: folderLabel } : {}),
+        ...(sf.driveFileId ? { driveFileId: sf.driveFileId } : {}),
+        ...(sf.driveUrl ? { driveUrl: sf.driveUrl } : {}),
+        ...(sf.driveFolderUrl ? { driveFolderUrl: sf.driveFolderUrl } : {}),
       };
       return {
-        id,
-        originalName: f.originalname.slice(0, 180),
-        mimeType: f.mimetype,
-        size: f.size,
-        url: `/api/files/${id}`,
+        id: sf.id,
+        originalName: sf.originalName,
+        mimeType: sf.mimeType,
+        size: sf.size,
+        url: `/api/files/${sf.id}`,
         ...(folderLabel ? { folderName: folderLabel } : {}),
+        ...(sf.driveFileId ? { driveFileId: sf.driveFileId } : {}),
+        ...(sf.driveUrl ? { driveUrl: sf.driveUrl } : {}),
+        ...(sf.driveFolderUrl ? { driveFolderUrl: sf.driveFolderUrl } : {}),
       };
     });
+
     saveStore();
     res.json({ files: results });
   });
@@ -408,6 +889,16 @@ app.get('/api/files/:id', (req, res) => {
   }
   const resolved = path.resolve(UPLOADS_DIR, rec.filename);
   if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+    if (rec.driveFileId && /^[a-zA-Z0-9_-]{10,120}$/.test(rec.driveFileId)) {
+      if (rec.mimeType.startsWith('image/')) {
+        res.redirect(302, `https://drive.google.com/thumbnail?id=${encodeURIComponent(rec.driveFileId)}&sz=w1600`);
+        return;
+      }
+      if (rec.driveUrl && isValidGoogleDriveUrl(rec.driveUrl)) {
+        res.redirect(302, rec.driveUrl);
+        return;
+      }
+    }
     res.status(404).json({ error: 'ไม่พบไฟล์ในระบบ' });
     return;
   }
@@ -447,6 +938,9 @@ app.post('/api/submissions', (req, res) => {
         size: stored.size,
         url: `/api/files/${stored.id}`,
         ...(stored.folderName ? { folderName: stored.folderName } : {}),
+        ...(stored.driveFileId ? { driveFileId: stored.driveFileId } : {}),
+        ...(stored.driveUrl ? { driveUrl: stored.driveUrl } : {}),
+        ...(stored.driveFolderUrl ? { driveFolderUrl: stored.driveFolderUrl } : {}),
       });
     }
   }
@@ -511,6 +1005,9 @@ app.put('/api/submissions', requireAdmin, (req, res) => {
         size: stored.size,
         url: `/api/files/${stored.id}`,
         ...(stored.folderName ? { folderName: stored.folderName } : {}),
+        ...(stored.driveFileId ? { driveFileId: stored.driveFileId } : {}),
+        ...(stored.driveUrl ? { driveUrl: stored.driveUrl } : {}),
+        ...(stored.driveFolderUrl ? { driveFolderUrl: stored.driveFolderUrl } : {}),
       });
     }
   }

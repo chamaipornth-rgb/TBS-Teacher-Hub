@@ -20,6 +20,9 @@ export interface UploadedFileMeta {
   size: number;
   url: string;
   folderName?: string;
+  driveFileId?: string;
+  driveUrl?: string;
+  driveFolderUrl?: string;
 }
 
 export interface Submission {
@@ -37,8 +40,20 @@ export interface AdminStatus {
   authenticated: boolean;
 }
 
+export interface DriveBridgeAdminConfig {
+  enabled: boolean;
+  webAppUrl: string;
+  rootFolderId: string;
+  rootFolderUrl: string;
+  secret: string;
+  hasEnvUrl: boolean;
+  hasEnvSecret: boolean;
+}
+
 export interface BootstrapPayload {
   tasks: TaskItem[];
   teachers: Teacher[];
   submissions: Record<string, Submission>;
+  driveEnabled?: boolean;
+  driveRootFolderUrl?: string;
 }

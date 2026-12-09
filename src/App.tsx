@@ -31,6 +31,10 @@ export default function App() {
   const [allTasks, setAllTasks] = useState<TaskItem[]>([]);
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [submissions, setSubmissions] = useState<Record<string, Submission>>({});
+  const [driveEnabled, setDriveEnabled] = useState(false);
+  const [driveRootFolderUrl, setDriveRootFolderUrl] = useState(
+    'https://drive.google.com/drive/folders/1tAPPLikXZCET7fDI6laMh6VvE0lRilP8',
+  );
 
   // Term / Year filter
   const [filterYear, setFilterYear] = useState<string>('');
@@ -111,6 +115,10 @@ export default function App() {
       setAllTasks(normalizedTasks);
       setTeachers(data.teachers || []);
       setSubmissions(data.submissions || {});
+      setDriveEnabled(Boolean(data.driveEnabled));
+      if (data.driveRootFolderUrl) {
+        setDriveRootFolderUrl(data.driveRootFolderUrl);
+      }
       setLoadError('');
 
       if (!termInitialized && normalizedTasks.length > 0) {
@@ -308,6 +316,8 @@ export default function App() {
                 onSubmitted={(sub) => {
                   setSubmissions((prev) => ({ ...prev, [sub.id]: sub }));
                 }}
+                driveEnabled={driveEnabled}
+                driveRootFolderUrl={driveRootFolderUrl}
                 onDeleted={(subId) => {
                   setSubmissions((prev) => {
                     const next = { ...prev };

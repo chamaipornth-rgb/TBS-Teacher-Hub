@@ -20,7 +20,6 @@ export function DashboardView({
   const [filterGroup, setFilterGroup] = useState('');
   const [filterTask, setFilterTask] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [showAllSubmissions, setShowAllSubmissions] = useState(false);
 
   const groups = useMemo(() => {
     return [...new Set(teachers.map((t) => t.group))].sort((a, b) =>
@@ -99,22 +98,6 @@ export function DashboardView({
       };
     });
   }, [filterGroup, groups, teachers, normalizedQuery, activeTasks, submissions]);
-
-  const submittedItems = useMemo(() => {
-    const items: { teacher: Teacher; task: TaskItem; sub: Submission }[] = [];
-    for (const t of filteredTeachers) {
-      for (const k of activeTasks) {
-        const sub = submissions[`${k.id}_${t.id}`];
-        if (sub) items.push({ teacher: t, task: k, sub });
-      }
-    }
-    items.sort((a, b) => (b.sub.at || '').localeCompare(a.sub.at || ''));
-    return items;
-  }, [filteredTeachers, activeTasks, submissions]);
-
-  const visibleSubmittedItems = showAllSubmissions
-    ? submittedItems
-    : submittedItems.slice(0, 12);
 
   const hasFilters = Boolean(filterGroup || filterTask || searchQuery);
 
@@ -281,68 +264,99 @@ export function DashboardView({
         </div>
       </section>
 
-      {/* Always-Visible Submitted Works Feed */}
-      <section className="rounded-xl border border-blue-900/15 bg-blue-50 p-5 sm:p-6 dark:border-blue-500/20 dark:bg-neutral-900">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      {/* Horizontal Teacher x Task Matrix Table */}
+      <section className="rounded-xl border border-blue-900/15 bg-blue-50 dark:border-blue-500/20 dark:bg-neutral-900">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-5 py-4 sm:px-6 dark:border-neutral-800">
           <div>
             <h2 className="text-lg font-bold text-blue-950 dark:text-blue-300">
-              📎 งานที่ส่งแล้ว ({submittedItems.length} รายการ)
+              📋 ตารางการส่งงานรายบุคคล ({filteredTeachers.length} คน · {activeTasks.length} งาน)
             </h2>
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              แสดงลิงก์ รูปภาพ และไฟล์แนบที่ครูส่งเข้ามาตามตัวกรองปัจจุบัน (เรียงจากล่าสุด)
+              แสดงชื่อ-สกุล และรายการงานแต่ละงานของแต่ละคนตามแนวนอนตามตัวกรองปัจจุบัน
             </p>
           </div>
-          {submittedItems.length > 12 && (
-            <button
-              type="button"
-              onClick={() => setShowAllSubmissions((v) => !v)}
-              className="rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-800 transition-colors hover:bg-blue-100/70 dark:border-blue-500/30 dark:bg-neutral-800 dark:text-blue-300 dark:hover:bg-neutral-700 whitespace-nowrap shrink-0"
-            >
-              {showAllSubmissions
-                ? 'ย่อรายการ (แสดง 12 ล่าสุด)'
-                : `แสดงทั้งหมด (${submittedItems.length} รายการ)`}
-            </button>
-          )}
         </div>
 
-        {submittedItems.length === 0 ? (
-          <div className="py-8 text-center">
-            <div className="mb-1.5 text-2xl" aria-hidden="true">
-              📭
-            </div>
-            <p className="text-sm text-neutral-500 dark:text-neutral-400">
-              {normalizedQuery
-                ? `ยังไม่มีรายการส่งงานที่ตรงกับคำค้นหา "${searchQuery.trim()}"`
-                : 'ยังไม่มีรายการส่งงานตามตัวกรองนี้'}
-            </p>
-          </div>
+        {filteredTeachers.length === 0 || activeTasks.length === 0 ? (
+          <p className="px-6 py-8 text-center text-sm text-neutral-500 dark:text-neutral-400">
+            {filteredTeachers.length === 0
+              ? 'ไม่พบรายชื่อครูตามตัวกรองที่เลือก'
+              : 'ยังไม่มีรายการงานตามตัวกรองที่เลือก'}
+          </p>
         ) : (
-          <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
-            {visibleSubmittedItems.map(({ teacher, task, sub }) => (
-              <div key={sub.id} className="py-4 first:pt-1 last:pb-1">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div className="text-sm font-bold text-neutral-950 dark:text-neutral-100">
-                    {teacher.name}{' '}
-                    <span className="font-normal text-neutral-500 dark:text-neutral-400">
-                      · {getGroupEmoji(teacher.group)} {teacher.group}
-                    </span>
-                  </div>
-                  <div className="font-num text-xs text-neutral-500 dark:text-neutral-400">
-                    🕒 ส่งเมื่อ {formatThaiDateTime(sub.at)}
-                  </div>
-                </div>
-                <div className="mt-1 text-sm font-semibold text-blue-700 dark:text-blue-400">
-                  📝 {task.title}{' '}
-                  <span className="font-normal text-xs text-neutral-500 dark:text-neutral-400">
-                    (ภาคเรียนที่ {task.term}/{task.year})
-                  </span>
-                </div>
-                <AttachmentList
-                  submission={sub}
-                  onPreviewImage={onPreviewImage}
-                />
-              </div>
-            ))}
+          <div className="max-h-[540px] overflow-auto">
+            <table className="w-full border-collapse text-left text-sm">
+              <thead className="sticky top-0 z-20">
+                <tr className="border-b border-blue-900/15 bg-blue-100 text-xs font-bold text-blue-950 dark:border-neutral-800 dark:bg-neutral-950 dark:text-blue-200">
+                  <th className="w-12 px-3 py-3 text-center">ที่</th>
+                  <th className="sticky left-0 z-30 min-w-[220px] border-r border-blue-900/15 bg-blue-100 px-4 py-3 dark:border-neutral-800 dark:bg-neutral-950">
+                    ชื่อ-สกุล
+                  </th>
+                  {activeTasks.map((k) => (
+                    <th
+                      key={k.id}
+                      className="min-w-[200px] border-r border-blue-900/10 px-4 py-3 last:border-r-0 dark:border-neutral-800"
+                    >
+                      <div className="font-bold text-blue-950 dark:text-blue-200">
+                        📝 {k.title}
+                      </div>
+                      <div className="mt-0.5 text-[11px] font-normal text-neutral-600 dark:text-neutral-400">
+                        ภาคเรียนที่ {k.term}/{k.year}
+                      </div>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {filteredTeachers.map((t, idx) => (
+                  <tr
+                    key={t.id}
+                    className="group hover:bg-blue-100/60 dark:hover:bg-neutral-800/60"
+                  >
+                    <td className="font-num px-3 py-3 text-center text-xs text-neutral-500 dark:text-neutral-400">
+                      {idx + 1}
+                    </td>
+                    <td className="sticky left-0 z-10 border-r border-blue-900/10 bg-blue-50 px-4 py-3 align-top group-hover:bg-blue-100/90 dark:border-neutral-800 dark:bg-neutral-900 dark:group-hover:bg-neutral-800">
+                      <div className="font-semibold text-neutral-950 dark:text-neutral-100">
+                        {t.name}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                        {getGroupEmoji(t.group)} {t.group}
+                      </div>
+                    </td>
+                    {activeTasks.map((k) => {
+                      const sub = submissions[`${k.id}_${t.id}`];
+                      return (
+                        <td
+                          key={k.id}
+                          className="border-r border-blue-900/10 px-4 py-3 align-top last:border-r-0 dark:border-neutral-800"
+                        >
+                          {sub ? (
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                                <span>✅ ส่งแล้ว</span>
+                                <span className="font-num text-[11px] font-normal text-neutral-500 dark:text-neutral-400">
+                                  ({formatThaiDateTime(sub.at)})
+                                </span>
+                              </div>
+                              <AttachmentList
+                                submission={sub}
+                                compact
+                                onPreviewImage={onPreviewImage}
+                              />
+                            </div>
+                          ) : (
+                            <span className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                              ⏳ ยังไม่ส่ง
+                            </span>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </section>
@@ -446,47 +460,29 @@ export function DashboardView({
               ยังไม่มีรายชื่อในหมวดนี้
             </p>
           ) : (
-            <div className="max-h-[520px] divide-y divide-neutral-200 overflow-y-auto dark:divide-neutral-800">
-              {completedTeachers.map((t) => {
-                const teacherSubs = activeTasks
-                  .map((k) => ({ task: k, sub: submissions[`${k.id}_${t.id}`] }))
-                  .filter((item): item is { task: TaskItem; sub: Submission } =>
-                    Boolean(item.sub),
-                  );
-                return (
-                  <div
-                    key={t.id}
-                    className="px-5 py-3.5 transition-colors hover:bg-blue-100/50 dark:hover:bg-neutral-800/50"
-                  >
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <span className="text-sm font-bold text-neutral-950 dark:text-neutral-100">
+            <div className="max-h-[420px] overflow-y-auto">
+              <table className="w-full border-collapse text-left text-sm">
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {completedTeachers.map((t) => (
+                    <tr
+                      key={t.id}
+                      className="hover:bg-blue-100/50 dark:hover:bg-neutral-800/50"
+                    >
+                      <td className="px-5 py-2.5 font-medium text-neutral-900 dark:text-neutral-100">
                         {t.name}
-                      </span>
-                      <span className="text-xs text-neutral-600 dark:text-neutral-400">
+                      </td>
+                      <td className="px-3 py-2.5 text-xs text-neutral-500 dark:text-neutral-400">
                         {getGroupEmoji(t.group)} {t.group}
-                      </span>
-                    </div>
-                    <div className="mt-2 divide-y divide-blue-900/10 border-t border-blue-900/10 dark:divide-neutral-800 dark:border-neutral-800">
-                      {teacherSubs.map(({ task, sub }) => (
-                        <div key={sub.id} className="pt-2 pb-1">
-                          <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                            <span className="font-semibold text-blue-900 dark:text-blue-300">
-                              📝 {task.title}
-                            </span>
-                            <span className="font-num text-neutral-500 dark:text-neutral-400">
-                              {formatThaiDateTime(sub.at)}
-                            </span>
-                          </div>
-                          <AttachmentList
-                            submission={sub}
-                            onPreviewImage={onPreviewImage}
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
+                      </td>
+                      {!filterTask && (
+                        <td className="font-num px-4 py-2.5 text-right text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                          {activeTasks.length}/{activeTasks.length}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </section>

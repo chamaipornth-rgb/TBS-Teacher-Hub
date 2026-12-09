@@ -26,6 +26,8 @@ interface TeacherViewProps {
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
   onPreviewImage: (url: string, title: string) => void;
   onGoToAdmin: () => void;
+  driveEnabled?: boolean;
+  driveRootFolderUrl?: string;
 }
 
 export function TeacherView({
@@ -41,6 +43,8 @@ export function TeacherView({
   onToast,
   onPreviewImage,
   onGoToAdmin,
+  driveEnabled = false,
+  driveRootFolderUrl = 'https://drive.google.com/drive/folders/1tAPPLikXZCET7fDI6laMh6VvE0lRilP8',
 }: TeacherViewProps) {
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
   const [linkDrafts, setLinkDrafts] = useState<Record<string, string>>({});
@@ -137,7 +141,7 @@ export function TeacherView({
           formData.append('files', processed, processed.name);
         }
         const uploadRes = await fetch(
-          `/api/upload?taskId=${encodeURIComponent(task.id)}`,
+          `/api/upload?taskId=${encodeURIComponent(task.id)}&teacherId=${encodeURIComponent(activeTeacher.id)}`,
           {
             method: 'POST',
             body: formData,
@@ -490,7 +494,7 @@ export function TeacherView({
                               <span>🔗 ลิงก์งาน (Google Drive, Canva ฯลฯ)</span>
                             </label>
                             <a
-                              href="https://drive.google.com/drive/folders/1tAPPLikXZCET7fDI6laMh6VvE0lRilP8"
+                              href={driveRootFolderUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-xs font-semibold text-blue-700 underline decoration-blue-700/40 hover:decoration-blue-700 dark:text-blue-300 dark:decoration-blue-300/50"
@@ -528,7 +532,9 @@ export function TeacherView({
                               <span>📎 แนบภาพ/เกียรติบัตรหรือ PDF (สูงสุด 5 ไฟล์)</span>
                             </label>
                             <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400">
-                              📁 เก็บในโฟลเดอร์งาน: {task.title}
+                              {driveEnabled
+                                ? `☁️ เก็บเข้า Google Drive โฟลเดอร์: ${task.title}`
+                                : `📁 เก็บในโฟลเดอร์งาน: ${task.title}`}
                             </span>
                           </div>
                           <label

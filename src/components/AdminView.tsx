@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Plus,
   Pencil,
@@ -15,8 +15,23 @@ import {
   X,
   UserPlus,
   Loader2,
+  Cloud,
+  Copy,
+  Check,
+  PlugZap,
+  RefreshCw,
+  ExternalLink,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
-import type { AdminStatus, Submission, TaskItem, Teacher, UploadedFileMeta } from '../types';
+import type {
+  AdminStatus,
+  DriveBridgeAdminConfig,
+  Submission,
+  TaskItem,
+  Teacher,
+  UploadedFileMeta,
+} from '../types';
 import {
   formatBytes,
   formatThaiDate,
@@ -110,8 +125,59 @@ export function AdminView({
   // Export state
   const [exportingType, setExportingType] = useState<'excel' | 'pdf' | null>(null);
 
+  // Google Apps Script Drive Bridge config
+  const [drivePanelOpen, setDrivePanelOpen] = useState(false);
+  const [driveConfig, setDriveConfig] = useState<DriveBridgeAdminConfig>({
+    enabled: false,
+    webAppUrl: '',
+    rootFolderId: '1tAPPLikXZCET7fDI6laMh6VvE0lRilP8',
+    rootFolderUrl: 'https://drive.google.com/drive/folders/1tAPPLikXZCET7fDI6laMh6VvE0lRilP8',
+    secret: '',
+    hasEnvUrl: false,
+    hasEnvSecret: false,
+  });
+  const [driveWebAppUrl, setDriveWebAppUrl] = useState('');
+  const [driveFolderInput, setDriveFolderInput] = useState(
+    'https://drive.google.com/drive/folders/1tAPPLikXZCET7fDI6laMh6VvE0lRilP8?usp=sharing',
+  );
+  const [driveSecret, setDriveSecret] = useState('');
+  const [driveEnabled, setDriveEnabled] = useState(false);
+  const [driveSaving, setDriveSaving] = useState(false);
+  const [driveTesting, setDriveTesting] = useState(false);
+  const [driveSyncing, setDriveSyncing] = useState(false);
+  const [driveTestResult, setDriveTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [copiedScript, setCopiedScript] = useState(false);
+
   // Two-step confirmation state
   const [confirmAction, setConfirmAction] = useState<string | null>(null);
+
+  const loadDriveBridgeConfig = useCallback(async () => {
+    if (!adminToken || !adminStatus.authenticated) return;
+    try {
+      const res = await fetch('/api/admin/drive-bridge', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as DriveBridgeAdminConfig;
+      setDriveConfig(data);
+      setDriveEnabled(data.enabled);
+      setDriveWebAppUrl(data.webAppUrl || '');
+      setDriveFolderInput(
+        data.rootFolderUrl ||
+          `https://drive.google.com/drive/folders/${data.rootFolderId}`,
+      );
+      setDriveSecret(data.secret || '');
+    } catch {
+      // Ignore transient load error
+    }
+  }, [adminToken, adminStatus.authenticated]);
+
+  useEffect(() => {
+    void loadDriveBridgeConfig();
+  }, [loadDriveBridgeConfig]);
 
   function armConfirm(key: string): boolean {
     if (confirmAction === key) {
@@ -315,7 +381,7 @@ export function AdminView({
           formData.append('files', processed, processed.name);
         }
         const uploadRes = await fetch(
-          `/api/upload?taskId=${encodeURIComponent(task.id)}`,
+          `/api/upload?taskId=${encodeURIComponent(task.id)}&teacherId=${encodeURIComponent(teacherId)}`,
           {
             method: 'POST',
             body: formData,
@@ -664,6 +730,241 @@ export function AdminView({
     onToast('ส่งออกไฟล์ CSV เรียบร้อยแล้ว 📥', 'success');
   }
 
+  const unsyncedFileCount = useMemo(() => {
+    let count = 0;
+    for (const sub of Object.values(submissions)) {
+      for (const f of sub.files || []) {
+        if (!f.driveFileId) count++;
+      }
+    }
+    return count;
+  }, [submissions]);
+
+  function generateRandomSecret() {
+    const bytes = new Uint8Array(12);
+    window.crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    setDriveSecret(hex);
+  }
+
+  const resolvedPreviewFolderId = useMemo(() => {
+    const trimmed = driveFolderInput.trim();
+    if (/^[a-zA-Z0-9_-]{10,120}$/.test(trimmed)) return trimmed;
+    const match = trimmed.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
+    if (match?.[1]) return match[1];
+    return driveConfig.rootFolderId || '1tAPPLikXZCET7fDI6laMh6VvE0lRilP8';
+  }, [driveFolderInput, driveConfig.rootFolderId]);
+
+  const appsScriptCode = useMemo(() => {
+    const folderLiteral = JSON.stringify(resolvedPreviewFolderId);
+    const secretLiteral = JSON.stringify(driveSecret.trim());
+    return `// Google Apps Script Web App สำหรับรับไฟล์งานครูเข้า Google Drive แยกโฟลเดอร์ตามชื่องาน
+const DEFAULT_ROOT_FOLDER_ID = ${folderLiteral};
+const SHARED_SECRET = ${secretLiteral};
+
+function jsonOut(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet() {
+  return jsonOut({ ok: true, message: 'Thabo School Drive Bridge Ready' });
+}
+
+function doPost(e) {
+  try {
+    if (!e || !e.postData || !e.postData.contents) {
+      return jsonOut({ ok: false, error: 'ไม่พบข้อมูลที่ส่งมา' });
+    }
+    const data = JSON.parse(e.postData.contents);
+    if (SHARED_SECRET && String(data.secret || '') !== SHARED_SECRET) {
+      return jsonOut({ ok: false, error: 'รหัสลับเชื่อมต่อ (Secret) ไม่ถูกต้อง' });
+    }
+
+    const folderId = String(data.rootFolderId || DEFAULT_ROOT_FOLDER_ID).trim();
+    const rootFolder = DriveApp.getFolderById(folderId);
+
+    if (data.action === 'ping') {
+      return jsonOut({
+        ok: true,
+        rootFolderName: rootFolder.getName(),
+        message: 'เชื่อมต่อสำเร็จ พร้อมเก็บไฟล์ในโฟลเดอร์ "' + rootFolder.getName() + '"'
+      });
+    }
+
+    const subName = String(data.folderName || 'ทั่วไป')
+      .replace(/[\\\\/:*?"<>|]/g, ' ')
+      .trim() || 'ทั่วไป';
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(15000);
+    let targetFolder;
+    try {
+      const iter = rootFolder.getFoldersByName(subName);
+      targetFolder = iter.hasNext() ? iter.next() : rootFolder.createFolder(subName);
+    } finally {
+      lock.releaseLock();
+    }
+
+    const bytes = Utilities.base64Decode(String(data.base64Data || ''));
+    const blob = Utilities.newBlob(
+      bytes,
+      String(data.mimeType || 'application/octet-stream'),
+      String(data.fileName || 'uploaded_file')
+    );
+    const file = targetFolder.createFile(blob);
+
+    if (data.teacherName) {
+      try {
+        file.setDescription(
+          'ผู้ส่ง: ' + data.teacherName +
+          (data.teacherGroup ? ' (' + data.teacherGroup + ')' : '') +
+          ' | งาน: ' + subName
+        );
+      } catch (err) {}
+    }
+
+    try {
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    } catch (err) {
+      try {
+        file.setSharing(DriveApp.Access.DOMAIN_WITH_LINK, DriveApp.Permission.VIEW);
+      } catch (err2) {}
+    }
+
+    return jsonOut({
+      ok: true,
+      fileId: file.getId(),
+      fileName: file.getName(),
+      fileUrl: 'https://drive.google.com/file/d/' + file.getId() + '/view?usp=sharing',
+      folderId: targetFolder.getId(),
+      folderName: targetFolder.getName(),
+      folderUrl: 'https://drive.google.com/drive/folders/' + targetFolder.getId()
+    });
+  } catch (err) {
+    return jsonOut({
+      ok: false,
+      error: err && err.message ? err.message : String(err)
+    });
+  }
+}`;
+  }, [resolvedPreviewFolderId, driveSecret]);
+
+  async function handleCopyScript() {
+    try {
+      await navigator.clipboard.writeText(appsScriptCode);
+      setCopiedScript(true);
+      onToast('คัดลอกโค้ด Google Apps Script เรียบร้อยแล้ว 📋', 'success');
+      setTimeout(() => setCopiedScript(false), 2500);
+    } catch {
+      onToast('ไม่สามารถคัดลอกอัตโนมัติได้ กรุณาลากคลุมคัดลอกจากกล่องโค้ด', 'error');
+    }
+  }
+
+  async function handleSaveDriveBridge(e: React.FormEvent) {
+    e.preventDefault();
+    setDriveSaving(true);
+    setDriveTestResult(null);
+    try {
+      const res = await fetch('/api/admin/drive-bridge', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          enabled: driveEnabled,
+          webAppUrl: driveWebAppUrl.trim(),
+          rootFolder: driveFolderInput.trim(),
+          secret: driveSecret.trim(),
+        }),
+      });
+      const data = (await res.json()) as DriveBridgeAdminConfig & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'บันทึกการตั้งค่าไม่สำเร็จ');
+      setDriveConfig(data);
+      setDriveEnabled(data.enabled);
+      setDriveSecret(data.secret || '');
+      await onRefreshData();
+      onToast(
+        data.enabled
+          ? 'บันทึกและเปิดใช้งาน Google Drive ผ่าน Apps Script แล้ว ✅'
+          : 'บันทึกการตั้งค่า Apps Script เรียบร้อยแล้ว',
+        'success',
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'บันทึกไม่สำเร็จ', 'error');
+    } finally {
+      setDriveSaving(false);
+    }
+  }
+
+  async function handleTestDriveBridge() {
+    setDriveTesting(true);
+    setDriveTestResult(null);
+    try {
+      const res = await fetch('/api/admin/drive-bridge/test', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          webAppUrl: driveWebAppUrl.trim(),
+          rootFolder: driveFolderInput.trim(),
+          secret: driveSecret.trim(),
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        rootFolderName?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'ทดสอบไม่สำเร็จ');
+      }
+      setDriveTestResult({
+        ok: true,
+        message: data.message || `เชื่อมต่อสำเร็จ (${data.rootFolderName || ''})`,
+      });
+      onToast('ทดสอบเชื่อมต่อ Google Drive ผ่าน Apps Script สำเร็จ 🎉', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ทดสอบเชื่อมต่อไม่สำเร็จ';
+      setDriveTestResult({ ok: false, message: msg });
+      onToast(msg, 'error');
+    } finally {
+      setDriveTesting(false);
+    }
+  }
+
+  async function handleSyncExistingToDrive() {
+    setDriveSyncing(true);
+    try {
+      const res = await fetch('/api/admin/drive-bridge/sync', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = (await res.json()) as {
+        syncedCount?: number;
+        errorCount?: number;
+        errors?: string[];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'ซิงค์ไฟล์ไม่สำเร็จ');
+      await onRefreshData();
+      if ((data.errorCount || 0) > 0) {
+        onToast(
+          `ส่งเข้า Drive สำเร็จ ${data.syncedCount || 0} ไฟล์ (ไม่สำเร็จ ${data.errorCount} ไฟล์)`,
+          'info',
+        );
+      } else {
+        onToast(
+          `ส่งไฟล์เดิมเข้า Google Drive เพิ่มอีก ${data.syncedCount || 0} ไฟล์เรียบร้อย ☁️`,
+          'success',
+        );
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'ซิงค์ไฟล์ไม่สำเร็จ', 'error');
+    } finally {
+      setDriveSyncing(false);
+    }
+  }
+
   // Auth Gate
   if (!adminStatus.authenticated || !adminToken) {
     return (
@@ -839,6 +1140,251 @@ export function AdminView({
           <span>ออกจากระบบ</span>
         </button>
       </div>
+
+      {/* 0. Google Apps Script -> Google Drive Bridge */}
+      <section className="rounded-xl border border-blue-900/15 bg-blue-50 p-5 sm:p-6 dark:border-blue-500/20 dark:bg-neutral-900">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-lg font-bold text-blue-950 dark:text-blue-300">
+                ☁️ เชื่อมต่อ Google Drive ผ่าน Google Apps Script
+              </h2>
+              <span
+                className={`rounded-md px-2 py-0.5 text-xs font-semibold ${
+                  driveConfig.enabled
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'bg-neutral-200 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300'
+                }`}
+              >
+                {driveConfig.enabled ? '🟢 เชื่อมต่อแล้ว' : '⚪ ยังไม่ได้เปิดใช้งาน'}
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-neutral-600 dark:text-neutral-400">
+              บันทึกไฟล์รูปภาพและ PDF ที่ครูแนบเข้าไปยังโฟลเดอร์ Google Drive ของโรงเรียน โดยสร้างโฟลเดอร์ย่อยตามชื่องานให้อัตโนมัติ
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <a
+              href={driveConfig.rootFolderUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100/70 dark:border-neutral-700 dark:bg-neutral-800 dark:text-blue-300 dark:hover:bg-neutral-700"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>เปิดโฟลเดอร์ Drive</span>
+            </a>
+            <button
+              type="button"
+              onClick={() => setDrivePanelOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-blue-800 dark:bg-blue-500 dark:hover:bg-blue-400"
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              <span>{drivePanelOpen ? 'ซ่อนการตั้งค่า' : 'ตั้งค่า / ดูโค้ด Apps Script'}</span>
+              {drivePanelOpen ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {drivePanelOpen && (
+          <div className="mt-5 space-y-5 border-t border-blue-900/15 pt-5 dark:border-neutral-800">
+            <form onSubmit={handleSaveDriveBridge} className="space-y-4">
+              <label className="flex items-center gap-2.5 text-sm font-semibold text-neutral-900 dark:text-neutral-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={driveEnabled}
+                  onChange={(e) => setDriveEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-neutral-300 text-blue-700 focus:ring-blue-600"
+                />
+                <span>เปิดใช้งานการส่งไฟล์แนบเข้า Google Drive ผ่าน Apps Script</span>
+              </label>
+
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="drive-folder-url"
+                    className="mb-1 block text-xs font-semibold text-neutral-700 dark:text-neutral-300"
+                  >
+                    📁 ลิงก์โฟลเดอร์ Google Drive หลัก (ปลายทาง)
+                  </label>
+                  <input
+                    id="drive-folder-url"
+                    type="text"
+                    value={driveFolderInput}
+                    onChange={(e) => setDriveFolderInput(e.target.value)}
+                    placeholder="https://drive.google.com/drive/folders/..."
+                    className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-xs sm:text-sm text-neutral-950 focus:border-blue-600 focus:outline-none dark:border-neutral-700 dark:bg-neutral-950 dark:text-neutral-100"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="drive-webapp-url"
+                    className="mb-1 block text-xs font-semibold text-neutral-700 dark:text-neutral-300"
+                  >
+                    🌐 Web App URL จากการ Deploy Google Apps Script
+                  </label>
+                  <input
+                    id="drive-webapp-url"
+                    type="url"
+                    disabled={driveConfig.hasEnvUrl}
+                    value={
+                      driveConfig.hasEnvUrl
+                        ? '(ตั้งค่าไว้ผ่านตัวแปรสภาพแวดล้อมแล้ว)'
+                        : driveWebAppUrl
+                    }
+                    onChange={(e) => setDriveWebAppUrl(e.target.value)}
+                    placeholder="https://script.google.com/macros/s/.../exec"
+                    className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-xs sm:text-sm text-neutral-950 focus:border-blue-600 focus:outline-none disabled:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-950 dark:text-neutral-100"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-end">
+                <div>
+                  <label
+                    htmlFor="drive-secret"
+                    className="mb-1 block text-xs font-semibold text-neutral-700 dark:text-neutral-300"
+                  >
+                    🔑 รหัสลับเชื่อมต่อ (Shared Secret) — ป้องกันผู้อื่นส่งไฟล์เข้า Script
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="drive-secret"
+                      type="text"
+                      disabled={driveConfig.hasEnvSecret}
+                      value={driveConfig.hasEnvSecret ? '(ตั้งค่าผ่าน Secrets แล้ว)' : driveSecret}
+                      onChange={(e) => setDriveSecret(e.target.value)}
+                      placeholder="กดสุ่มรหัสหรือตั้งรหัสลับเอง…"
+                      className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-xs sm:text-sm text-neutral-950 focus:border-blue-600 focus:outline-none disabled:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-950 dark:text-neutral-100"
+                    />
+                    {!driveConfig.hasEnvSecret && (
+                      <button
+                        type="button"
+                        onClick={generateRandomSecret}
+                        className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100/70 dark:border-neutral-700 dark:bg-neutral-800 dark:text-blue-300 whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>สุ่มรหัส</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={driveTesting || driveSaving}
+                    onClick={handleTestDriveBridge}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-700 bg-white px-4 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100/70 disabled:opacity-60 dark:border-blue-400 dark:bg-neutral-800 dark:text-blue-300"
+                  >
+                    {driveTesting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <PlugZap className="h-3.5 w-3.5" />
+                    )}
+                    <span>{driveTesting ? 'กำลังทดสอบ…' : 'ทดสอบการเชื่อมต่อ'}</span>
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={driveSaving || driveTesting}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-60 dark:bg-blue-500 dark:hover:bg-blue-400"
+                  >
+                    {driveSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{driveSaving ? 'กำลังบันทึก…' : '💾 บันทึกการตั้งค่า'}</span>
+                  </button>
+
+                  {driveConfig.enabled && unsyncedFileCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={driveSyncing}
+                      onClick={handleSyncExistingToDrive}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-60"
+                    >
+                      {driveSyncing ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Cloud className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {driveSyncing
+                          ? 'กำลังส่งขึ้น Drive…'
+                          : `ส่งไฟล์เดิมขึ้น Drive (${unsyncedFileCount} ไฟล์)`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {driveTestResult && (
+                <div
+                  className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+                    driveTestResult.ok
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                      : 'border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300'
+                  }`}
+                >
+                  {driveTestResult.ok ? '✅ ' : '⚠️ '}
+                  {driveTestResult.message}
+                </div>
+              )}
+            </form>
+
+            {/* Step-by-step guide & copyable Apps Script code */}
+            <div className="rounded-lg border border-blue-900/15 bg-white p-4 dark:border-neutral-800 dark:bg-neutral-950/70">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-blue-950 dark:text-blue-300">
+                    📜 ขั้นตอนสร้างและติดตั้ง Google Apps Script
+                  </h3>
+                  <ol className="mt-1 list-inside list-decimal space-y-0.5 text-xs text-neutral-600 dark:text-neutral-300">
+                    <li>
+                      เปิด{' '}
+                      <a
+                        href="https://script.google.com"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-blue-700 underline dark:text-blue-400"
+                      >
+                        script.google.com
+                      </a>{' '}
+                      ด้วยบัญชี Google เจ้าของโฟลเดอร์ แล้วกด <b>โปรเจกต์ใหม่ (New project)</b>
+                    </li>
+                    <li>
+                      กดปุ่ม <b>คัดลอกโค้ด Apps Script</b> ด้านขวา แล้วนำไปวางแทนที่โค้ดเดิมทั้งหมดและกดบันทึก
+                    </li>
+                    <li>
+                      กด <b>ทำให้ใช้งานได้ (Deploy) &gt; การทำให้ใช้งานได้รายการใหม่ &gt; เว็บแอป (Web app)</b>
+                    </li>
+                    <li>
+                      เลือก <b>ดำเนินการในฐานะ: ฉัน (Me)</b> และ <b>ผู้ที่มีสิทธิ์เข้าถึง: ทุกคน (Anyone)</b> แล้วคัดลอก <b>Web App URL</b> มาวางด้านบน กดทดสอบและบันทึก
+                    </li>
+                  </ol>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyScript}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-800 dark:bg-blue-500 dark:hover:bg-blue-400 shrink-0"
+                >
+                  {copiedScript ? (
+                    <Check className="h-3.5 w-3.5" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  <span>{copiedScript ? 'คัดลอกแล้ว!' : 'คัดลอกโค้ด Apps Script'}</span>
+                </button>
+              </div>
+              <pre className="max-h-56 overflow-auto rounded-lg border border-neutral-200 bg-neutral-950 p-3 text-[11px] leading-relaxed text-blue-100 dark:border-neutral-800">
+                <code>{appsScriptCode}</code>
+              </pre>
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* 1. Task Management */}
       <section className="rounded-xl border border-blue-900/15 bg-blue-50 p-5 sm:p-6 dark:border-blue-500/20 dark:bg-neutral-900">
